@@ -622,7 +622,7 @@ impl LocalLspStore {
             let pending_workspace_folders = pending_workspace_folders.clone();
             async move |cx| {
                 let binary = binary.await?;
-                let installation_lease = binary.installation_lease;
+                let installation_leases = binary.installation_leases;
                 let binary = binary.binary;
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(server) = lsp_store
@@ -637,7 +637,7 @@ impl LocalLspStore {
                     .ok()
                     .flatten()
                 {
-                    return Ok(server.with_installation_lease(installation_lease));
+                    return Ok(server.with_installation_leases(installation_leases));
                 }
 
                 let code_action_kinds = adapter.code_action_kinds();
@@ -651,7 +651,7 @@ impl LocalLspStore {
                     Some(pending_workspace_folders),
                     cx,
                 )
-                .map(|server| server.with_installation_lease(installation_lease))
+                .map(|server| server.with_installation_leases(installation_leases))
             }
         });
 

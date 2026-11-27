@@ -56,6 +56,14 @@ pub trait Extension: Send + Sync + 'static {
     /// Returns the path to this extension's working directory.
     fn work_dir(&self) -> Arc<Path>;
 
+    /// Keep extension files alive while a language server is starting or running.
+    fn language_server_installation_leases(
+        &self,
+        _id: &LanguageServerName,
+    ) -> Vec<Arc<fs::FileLock>> {
+        Vec::new()
+    }
+
     /// Returns a path relative to this extension's working directory.
     fn path_from_extension(&self, path: &Path) -> PathBuf {
         normalize_path(&self.work_dir().join(path))
@@ -68,6 +76,47 @@ pub trait Extension: Send + Sync + 'static {
         worktree: Arc<dyn WorktreeDelegate>,
         language_server_status_source: EntityId,
     ) -> Result<Command>;
+
+    fn supports_managed_language_server_updates(&self, _id: &LanguageServerName) -> bool {
+        false
+    }
+
+    async fn local_language_server_command(
+        &self,
+        _id: LanguageServerName,
+        _worktree: Arc<dyn WorktreeDelegate>,
+        _status_source: EntityId,
+    ) -> Result<Option<Command>> {
+        Ok(None)
+    }
+
+    async fn cached_language_server_command(
+        &self,
+        _id: LanguageServerName,
+        _directory: String,
+        _status_source: EntityId,
+    ) -> Result<Option<Command>> {
+        Ok(None)
+    }
+
+    async fn latest_language_server_version(
+        &self,
+        _id: LanguageServerName,
+        _pre_release: bool,
+        _status_source: EntityId,
+    ) -> Result<String> {
+        bail!("managed language server updates are not supported")
+    }
+
+    async fn install_language_server(
+        &self,
+        _id: LanguageServerName,
+        _version: String,
+        _directory: String,
+        _status_source: EntityId,
+    ) -> Result<Command> {
+        bail!("managed language server updates are not supported")
+    }
 
     async fn language_server_initialization_options(
         &self,

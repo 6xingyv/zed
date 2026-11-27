@@ -260,7 +260,7 @@ pub trait ExtensionLanguageServerProxy: Send + Sync + 'static {
         &self,
         extension: Arc<dyn Extension>,
         language_server_id: LanguageServerName,
-        language: LanguageName,
+        languages: Vec<LanguageName>,
     );
 
     fn remove_language_server(
@@ -283,13 +283,13 @@ impl ExtensionLanguageServerProxy for ExtensionHostProxy {
         &self,
         extension: Arc<dyn Extension>,
         language_server_id: LanguageServerName,
-        language: LanguageName,
+        languages: Vec<LanguageName>,
     ) {
         let Some(proxy) = self.language_server_proxy.read().clone() else {
             return;
         };
 
-        proxy.register_language_server(extension, language_server_id, language)
+        proxy.register_language_server(extension, language_server_id, languages)
     }
 
     fn remove_language_server(

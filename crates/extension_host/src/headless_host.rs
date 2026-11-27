@@ -46,6 +46,7 @@ pub struct HeadlessExtensionStore {
     failed_removals: HashSet<Arc<str>>,
     operation_lock: Arc<futures::lock::Mutex<()>>,
     _stale_uploads_sweep: Task<()>,
+    _work_dir_sweep: Task<()>,
 }
 
 #[derive(Clone)]
@@ -79,6 +80,21 @@ impl HeadlessExtensionStore {
                 }
             });
 
+            let work_dir_sweep = cx.spawn({
+                let fs = fs.clone();
+                let work_root = extension_dir.join("work");
+                let installed_root = extension_dir.clone();
+                async move |_, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(crate::work_dir::SWEEP_INTERVAL)
+                            .await;
+                        crate::work_dir::sweep(&fs, &work_root, &installed_root)
+                            .await
+                            .log_err();
+                    }
+                }
+            });
             Self {
                 fs: fs.clone(),
                 wasm_host: WasmHost::new(
@@ -95,6 +111,7 @@ impl HeadlessExtensionStore {
                 failed_removals: HashSet::default(),
                 operation_lock: Arc::default(),
                 _stale_uploads_sweep: stale_uploads_sweep,
+                _work_dir_sweep: work_dir_sweep,
             }
         })
     }
@@ -356,7 +373,7 @@ impl HeadlessExtensionStore {
                     self.proxy.register_language_server(
                         extension,
                         server_name.clone(),
-                        language.clone(),
+                        vec![language.clone()],
                     );
                 }
             }
@@ -406,13 +423,20 @@ impl HeadlessExtensionStore {
                 registrations.push(language_registration_from_config(config.clone()));
             }
             if let Some(wasm_extension) = &current.wasm_extension {
+                let mut languages_by_server = BTreeMap::<_, Vec<_>>::new();
                 for (server_name, language) in &current.language_servers {
+                    languages_by_server
+                        .entry(server_name.clone())
+                        .or_default()
+                        .push(language.clone());
+                }
+                for (server_name, languages) in languages_by_server {
+                    log::info!("Loaded language server: {server_name}");
                     self.proxy.register_language_server(
                         wasm_extension.clone(),
-                        server_name.clone(),
-                        language.clone(),
+                        server_name,
+                        languages,
                     );
-                    log::info!("Loaded language server: {server_name}");
                 }
                 for (adapter_name, schema_path) in &current.debug_adapters {
                     self.proxy.register_debug_adapter(
@@ -494,6 +518,9 @@ impl HeadlessExtensionStore {
 
         let path = self.extension_dir.join(extension_id.as_ref());
         let fs = self.fs.clone();
+        let installed_root = self.extension_dir.clone();
+        let work_root = self.wasm_host.work_dir.clone();
+        let extension_id = extension_id.clone();
         cx.spawn(async move |_, _cx| {
             for removal in join_all(removal_tasks).await {
                 removal.log_err();
@@ -507,7 +534,16 @@ impl HeadlessExtensionStore {
                 },
             )
             .await
-            .with_context(|| format!("Removing directory {path:?}"))
+            .with_context(|| format!("Removing directory {path:?}"))?;
+            crate::work_dir::request_removal(
+                fs.as_ref(),
+                &work_root,
+                &installed_root,
+                &extension_id,
+            )
+            .await
+            .log_err();
+            Ok(())
         })
     }
 

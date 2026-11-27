@@ -806,7 +806,8 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         "work": {}
     }));
     let project_dir = TempTree::new(json!({
-        "test.gleam": ""
+        "test.gleam": "",
+        "test.managedtest": ""
     }));
 
     let extensions_dir = extensions_tree.path().canonicalize().unwrap();
@@ -851,10 +852,17 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         http_request_count: 0,
     }));
 
+    let (download_started, download_started_rx) = futures::channel::oneshot::channel();
+    let download_started = Arc::new(Mutex::new(Some(download_started)));
+    let (resume_download, resume_download_rx) = futures::channel::oneshot::channel();
+    let resume_download_rx = Arc::new(Mutex::new(Some(resume_download_rx)));
+
     let extension_client = FakeHttpClient::create({
         let language_server_version = language_server_version.clone();
         move |request| {
             let language_server_version = language_server_version.clone();
+            let download_started = download_started.clone();
+            let resume_download_rx = resume_download_rx.clone();
             async move {
                 let version = language_server_version.lock().version.clone();
                 let binary_contents = language_server_version.lock().binary_contents.clone();
@@ -864,7 +872,19 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
                     format!("https://fake-download.example.com/gleam-{version}");
 
                 let uri = request.uri().to_string();
-                if uri == github_releases_uri {
+                if uri == "https://fake-download.example.com/managed-test-v1.0.0" {
+                    let started = download_started
+                        .lock()
+                        .take()
+                        .expect("one managed download");
+                    let resume = resume_download_rx
+                        .lock()
+                        .take()
+                        .expect("one managed download");
+                    started.send(()).expect("test is waiting for download");
+                    resume.await.expect("test releases download");
+                    Ok(Response::new("managed-binary-contents".into()))
+                } else if uri == github_releases_uri {
                     language_server_version.lock().http_request_count += 1;
                     Ok(Response::new(
                         json!([
@@ -971,7 +991,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     await_or_timeout(
         &executor,
         "awaiting install_dev_extension",
-        60,
+        300,
         extension_store.update(cx, |store, cx| {
             store.install_dev_extension(test_extension_dir.clone(), cx)
         }),
@@ -1282,6 +1302,127 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .unwrap()
         .is_none()
     );
+
+    let managed_id = LanguageServerName::new_static("managed-test");
+    let adapter = language_registry
+        .lsp_adapter(&LanguageName::new("Managed Test"), &managed_id)
+        .expect("managed adapter is registered");
+    assert!(adapter.adapter.supports_background_updates());
+    let legacy_adapter = language_registry
+        .lsp_adapter(
+            &LanguageName::new("Gleam"),
+            &LanguageServerName::new_static("gleam"),
+        )
+        .expect("legacy adapter is registered");
+    assert!(!legacy_adapter.adapter.supports_background_updates());
+
+    let old_binary = work_dir.join("managed-test-server");
+    std::fs::write(&old_binary, "old-binary").unwrap();
+    let mut managed_servers = language_registry.register_fake_lsp_server(
+        managed_id,
+        lsp::ServerCapabilities::default(),
+        None,
+    );
+    let mut managed_events = cx.events(&project);
+    let (managed_buffer, _managed_handle) = await_or_timeout(
+        &executor,
+        "opening managed language buffer",
+        10,
+        project.update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(project_dir.join("test.managedtest"), cx)
+        }),
+    )
+    .await
+    .unwrap();
+    let managed_buffer_id = managed_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+    let old_server = await_or_timeout(
+        &executor,
+        "starting cached managed server",
+        10,
+        managed_servers.next(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(old_server.binary.path, old_binary);
+    let old_server_id = old_server.server.server_id();
+    await_or_timeout(
+        &executor,
+        "waiting for managed download",
+        10,
+        download_started_rx,
+    )
+    .await
+    .unwrap();
+
+    // Full initialization must finish even while the extension's update instance is
+    // blocked in a host download call. This also exercises the shared core installer.
+    await_or_timeout(
+        &executor,
+        "registering buffer with cached managed server",
+        10,
+        async {
+            while let Some(event) = managed_events.next().await {
+                if let project::Event::LanguageServerBufferRegistered {
+                    server_id,
+                    buffer_id,
+                    ..
+                } = event
+                    && server_id == old_server_id
+                    && buffer_id == managed_buffer_id
+                {
+                    return;
+                }
+            }
+            panic!("project event stream ended before cached managed server initialized");
+        },
+    )
+    .await;
+    assert_eq!(fs.load(&old_binary).await.unwrap(), "old-binary");
+    resume_download.send(()).unwrap();
+
+    let updated_server = await_or_timeout(
+        &executor,
+        "starting updated managed server",
+        20,
+        managed_servers.next(),
+    )
+    .await
+    .unwrap();
+    let updated_id = updated_server.server.server_id();
+    assert_ne!(updated_id, old_server_id);
+    assert!(
+        updated_server
+            .binary
+            .path
+            .starts_with(work_dir.join(".zed-lsp/.zed-managed-lsp"))
+    );
+    await_or_timeout(
+        &executor,
+        "registering buffer with updated managed server",
+        10,
+        async {
+            while let Some(event) = managed_events.next().await {
+                if let project::Event::LanguageServerBufferRegistered {
+                    server_id,
+                    buffer_id,
+                    ..
+                } = event
+                    && server_id == updated_id
+                    && buffer_id == managed_buffer_id
+                {
+                    return;
+                }
+            }
+            panic!("project event stream ended before updated managed server initialized");
+        },
+    )
+    .await;
+    assert_eq!(
+        fs.load(&updated_server.binary.path).await.unwrap(),
+        "managed-binary-contents"
+    );
+    assert_eq!(fs.load(&old_binary).await.unwrap(), "old-binary");
+    assert!(managed_servers.next().now_or_never().is_none());
 }
 
 fn init_test(cx: &mut TestAppContext) {

@@ -96,7 +96,7 @@ async fn resolve<I: LspInstaller>(
     }
     Some(ResolvedLanguageServerBinary {
         binary,
-        installation_lease: Some(lease),
+        installation_leases: vec![lease],
         previous: None,
     })
 }
@@ -297,7 +297,7 @@ where
         .log_err();
     Ok(ResolvedLanguageServerBinary {
         binary,
-        installation_lease: Some(Arc::new(lease)),
+        installation_leases: vec![Arc::new(lease)],
         previous: previous.map(Box::new),
     })
 }

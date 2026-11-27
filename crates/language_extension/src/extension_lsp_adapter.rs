@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +11,8 @@ use futures::{FutureExt, future::join_all};
 use gpui::{App, AppContext, AsyncApp, Task};
 use language::{
     BinaryStatus, CodeLabel, DynLspInstaller, HighlightId, Language, LanguageName,
-    LanguageServerBinaryLocations, LspAdapter, LspAdapterDelegate, ServerBinaryCache, Toolchain,
+    LanguageServerBinaryLocations, LspAdapter, LspAdapterDelegate, LspInstaller, ServerBinaryCache,
+    Toolchain,
 };
 use lsp::{
     CodeActionKind, LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerName,
@@ -18,7 +20,7 @@ use lsp::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use util::{ResultExt, maybe, rel_path::RelPath};
+use util::{ResultExt, maybe, paths::SanitizedPath, rel_path::RelPath};
 
 use crate::{LanguageServerRegistryProxy, LspAccess};
 
@@ -56,16 +58,25 @@ impl ExtensionLanguageServerProxy for LanguageServerRegistryProxy {
         &self,
         extension: Arc<dyn Extension>,
         language_server_id: LanguageServerName,
-        language: LanguageName,
+        languages: Vec<LanguageName>,
     ) {
-        self.language_registry.register_lsp_adapter(
-            language.clone(),
-            Arc::new(ExtensionLspAdapter::new(
-                extension,
-                language_server_id,
-                language,
-            )),
-        );
+        let mut shared_adapter: Option<Arc<ExtensionLspAdapter>> = None;
+        for language in languages {
+            let adapter = shared_adapter.clone().unwrap_or_else(|| {
+                Arc::new(ExtensionLspAdapter::new(
+                    extension.clone(),
+                    language_server_id.clone(),
+                    language.clone(),
+                ))
+            });
+            // The managed API is language-independent. Older extensions may use the
+            // language argument, so retain their separate adapters.
+            if adapter.supports_background_updates() {
+                shared_adapter = Some(adapter.clone());
+            }
+            self.language_registry
+                .register_lsp_adapter(language, adapter);
+        }
     }
 
     fn remove_language_server(
@@ -162,6 +173,84 @@ impl ExtensionLspAdapter {
             language_name,
         }
     }
+
+    fn command_to_binary(&self, command: extension::Command) -> LanguageServerBinary {
+        // on windows, extensions might produce weird paths
+        // that start with a leading slash due to WASI
+        // requiring that for PWD and friends so account for
+        // that here and try to transform those paths back
+        // to windows paths
+        //
+        // if we don't do this, std will interpret the path as relative,
+        // which changes join behavior
+        let command_path: &Path = if cfg!(windows)
+            && let Some(command) = command.command.to_str()
+        {
+            let mut chars = command.chars();
+            if chars.next().is_some_and(|c| c == '/')
+                && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.next().is_some_and(|c| c == ':')
+                && chars.next().is_some_and(|c| c == '\\' || c == '/')
+            {
+                // looks like a windows path with a leading slash, so strip it
+                command.trim_prefix('/').as_ref()
+            } else {
+                command.as_ref()
+            }
+        } else {
+            command.command.as_ref()
+        };
+        let path = self.extension.path_from_extension(command_path);
+
+        LanguageServerBinary {
+            path,
+            arguments: command
+                .args
+                .into_iter()
+                .map(|arg| {
+                    // on windows, extensions might produce weird paths
+                    // that start with a leading slash due to WASI
+                    // requiring that for PWD and friends so account for
+                    // that here and try to transform those paths back
+                    // to windows paths
+                    if cfg!(windows) {
+                        let mut chars = arg.chars();
+                        if chars.next().is_some_and(|c| c == '/')
+                            && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                            && chars.next().is_some_and(|c| c == ':')
+                            && chars.next().is_some_and(|c| c == '\\' || c == '/')
+                        {
+                            // looks like a windows path with a leading slash, so strip it
+                            arg.trim_prefix('/').into()
+                        } else {
+                            arg.into()
+                        }
+                    } else {
+                        arg.into()
+                    }
+                })
+                .collect(),
+            env: Some(command.env.into_iter().collect()),
+        }
+    }
+
+    fn managed_container(&self) -> Option<Arc<Path>> {
+        if !self
+            .extension
+            .supports_managed_language_server_updates(&self.language_server_id)
+        {
+            return None;
+        }
+        let directory =
+            extension::managed_language_server_directory_name(&self.language_server_id)?;
+        Some(
+            self.extension
+                .work_dir()
+                .join(".zed-lsp")
+                .join(directory)
+                .into(),
+        )
+    }
 }
 
 #[async_trait(?Send)]
@@ -169,11 +258,44 @@ impl DynLspInstaller for ExtensionLspAdapter {
     fn get_language_server_command(
         self: Arc<Self>,
         delegate: Arc<dyn LspAdapterDelegate>,
-        _: Option<Toolchain>,
-        _: LanguageServerBinaryOptions,
-        _: ServerBinaryCache,
-        _: AsyncApp,
+        toolchain: Option<Toolchain>,
+        binary_options: LanguageServerBinaryOptions,
+        cache: ServerBinaryCache,
+        cx: AsyncApp,
     ) -> LanguageServerBinaryLocations {
+        let leases = self
+            .extension
+            .language_server_installation_leases(&self.language_server_id);
+        if let Some(container) = self.managed_container() {
+            let commands = DynLspInstaller::get_language_server_command(
+                Arc::new(ManagedExtensionInstaller {
+                    adapter: self,
+                    container,
+                }),
+                delegate,
+                toolchain,
+                binary_options,
+                cache,
+                cx,
+            );
+            return async move {
+                let (binary, download) = commands.await;
+                let binary = binary.map(|mut binary| {
+                    binary.extend_installation_leases(&leases);
+                    binary
+                });
+                let download = download.map(|download| {
+                    async move {
+                        let mut binary = download.await?;
+                        binary.extend_installation_leases(&leases);
+                        Ok(binary)
+                    }
+                    .boxed_local()
+                });
+                (binary, download)
+            }
+            .boxed_local();
+        }
         async move {
             let ret = maybe!(async move {
                 let language_server_status_source = delegate.status_source_id();
@@ -188,66 +310,15 @@ impl DynLspInstaller for ExtensionLspAdapter {
                     )
                     .await?;
 
-                // on windows, extensions might produce weird paths
-                // that start with a leading slash due to WASI
-                // requiring that for PWD and friends so account for
-                // that here and try to transform those paths back
-                // to windows paths
-                //
-                // if we don't do this, std will interpret the path as relative,
-                // which changes join behavior
-                let command_path: &Path = if cfg!(windows)
-                    && let Some(command) = command.command.to_str()
-                {
-                    let mut chars = command.chars();
-                    if chars.next().is_some_and(|c| c == '/')
-                        && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-                        && chars.next().is_some_and(|c| c == ':')
-                        && chars.next().is_some_and(|c| c == '\\' || c == '/')
-                    {
-                        // looks like a windows path with a leading slash, so strip it
-                        command.trim_prefix('/').as_ref()
-                    } else {
-                        command.as_ref()
-                    }
-                } else {
-                    command.command.as_ref()
-                };
-                let path = self.extension.path_from_extension(command_path);
-
-                Ok(LanguageServerBinary {
-                    path,
-                    arguments: command
-                        .args
-                        .into_iter()
-                        .map(|arg| {
-                            // on windows, extensions might produce weird paths
-                            // that start with a leading slash due to WASI
-                            // requiring that for PWD and friends so account for
-                            // that here and try to transform those paths back
-                            // to windows paths
-                            if cfg!(windows) {
-                                let mut chars = arg.chars();
-                                if chars.next().is_some_and(|c| c == '/')
-                                    && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-                                    && chars.next().is_some_and(|c| c == ':')
-                                    && chars.next().is_some_and(|c| c == '\\' || c == '/')
-                                {
-                                    // looks like a windows path with a leading slash, so strip it
-                                    arg.trim_prefix('/').into()
-                                } else {
-                                    arg.into()
-                                }
-                            } else {
-                                arg.into()
-                            }
-                        })
-                        .collect(),
-                    env: Some(command.env.into_iter().collect()),
-                })
+                Ok(self.command_to_binary(command))
             })
             .await;
-            (ret.map(Into::into), None)
+            let ret = ret.map(|binary| {
+                let mut binary = language::ResolvedLanguageServerBinary::from(binary);
+                binary.extend_installation_leases(&leases);
+                binary
+            });
+            (ret, None)
         }
         .boxed_local()
     }
@@ -263,10 +334,198 @@ impl DynLspInstaller for ExtensionLspAdapter {
     }
 }
 
+struct ManagedExtensionInstaller {
+    adapter: Arc<ExtensionLspAdapter>,
+    container: Arc<Path>,
+}
+
+impl ManagedExtensionInstaller {
+    fn installation_directory(&self, directory: &Path) -> Result<String> {
+        if directory == self.container.as_ref() {
+            // Existing extensions installed directly in their work directory.
+            return Ok(".".into());
+        }
+        let work_dir = self.adapter.extension.work_dir();
+        let path = directory.strip_prefix(&*work_dir)?;
+        let path = path
+            .to_str()
+            .context("invalid extension installation path")?;
+        Ok(if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_owned()
+        })
+    }
+
+    fn validate_command(
+        &self,
+        mut binary: LanguageServerBinary,
+        directory: &Path,
+    ) -> Result<LanguageServerBinary> {
+        let work_dir = self.adapter.extension.work_dir();
+        let directory = if directory == self.container.as_ref() {
+            &*work_dir
+        } else {
+            directory
+        };
+        // WASI exposes a simplified Windows path, whereas the host may use a
+        // verbatim path. Retain the host spelling for installation/lease lookup.
+        let simplified = SanitizedPath::new(directory).as_path();
+        let legacy = directory == work_dir.as_ref();
+        let managed_root = work_dir.join(".zed-lsp");
+        let managed_root = SanitizedPath::new(&managed_root);
+        if legacy {
+            anyhow::ensure!(
+                !SanitizedPath::new(&binary.path)
+                    .as_path()
+                    .starts_with(managed_root.as_path())
+                    && !binary.arguments.iter().any(|argument| {
+                        SanitizedPath::new(Path::new(argument))
+                            .as_path()
+                            .starts_with(managed_root.as_path())
+                    }),
+                "legacy language server lookup must not reference managed installations"
+            );
+        }
+        let mut references_installation = false;
+        if let Ok(relative) = SanitizedPath::new(&binary.path)
+            .as_path()
+            .strip_prefix(simplified)
+        {
+            binary.path = directory.join(relative);
+            references_installation = true;
+        }
+        for argument in &mut binary.arguments {
+            if let Ok(relative) = SanitizedPath::new(Path::new(argument))
+                .as_path()
+                .strip_prefix(simplified)
+            {
+                *argument = directory.join(relative).into_os_string();
+                references_installation = true;
+            }
+        }
+        anyhow::ensure!(
+            references_installation,
+            "managed language server command must reference its installation directory"
+        );
+        Ok(binary)
+    }
+}
+
+#[async_trait(?Send)]
+impl LspAdapter for ManagedExtensionInstaller {
+    fn name(&self) -> LanguageServerName {
+        self.adapter.name()
+    }
+
+    fn supports_background_updates(&self) -> bool {
+        true
+    }
+
+    fn is_extension(&self) -> bool {
+        true
+    }
+}
+
+impl LspInstaller for ManagedExtensionInstaller {
+    type BinaryVersion = String;
+
+    fn installation_container(&self) -> Option<Arc<Path>> {
+        Some(self.container.clone())
+    }
+
+    fn version_key(&self, version: &String) -> Option<String> {
+        Some(version.clone())
+    }
+
+    async fn check_if_user_installed(
+        &self,
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        _: Option<Toolchain>,
+        _: &AsyncApp,
+    ) -> Option<LanguageServerBinary> {
+        let status_source = delegate.status_source_id();
+        let worktree = Arc::new(WorktreeDelegateAdapter(delegate.clone()));
+        self.adapter
+            .extension
+            .local_language_server_command(self.adapter.name(), worktree, status_source)
+            .await
+            .log_err()
+            .flatten()
+            .map(|command| self.adapter.command_to_binary(command))
+    }
+
+    async fn fetch_latest_server_version(
+        &self,
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        pre_release: bool,
+        _: &mut AsyncApp,
+    ) -> Result<String> {
+        let version = self
+            .adapter
+            .extension
+            .latest_language_server_version(
+                self.adapter.name(),
+                pre_release,
+                delegate.status_source_id(),
+            )
+            .await?;
+        anyhow::ensure!(
+            !version.is_empty(),
+            "empty language server release identifier"
+        );
+        Ok(version)
+    }
+
+    fn fetch_server_binary(
+        &self,
+        version: String,
+        directory: PathBuf,
+        delegate: &Arc<dyn LspAdapterDelegate>,
+    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        let installation = self.installation_directory(&directory);
+        let adapter = self.adapter.clone();
+        let container = self.container.clone();
+        let status_source = delegate.status_source_id();
+        async move {
+            let command = adapter
+                .extension
+                .install_language_server(adapter.name(), version, installation?, status_source)
+                .await?;
+            let binary = adapter.command_to_binary(command);
+            Self { adapter, container }.validate_command(binary, &directory)
+        }
+    }
+
+    async fn cached_server_binary(
+        &self,
+        directory: PathBuf,
+        delegate: &dyn LspAdapterDelegate,
+    ) -> Option<LanguageServerBinary> {
+        let installation = self.installation_directory(&directory).log_err()?;
+        let command = self
+            .adapter
+            .extension
+            .cached_language_server_command(
+                self.adapter.name(),
+                installation,
+                delegate.status_source_id(),
+            )
+            .await
+            .log_err()??;
+        self.validate_command(self.adapter.command_to_binary(command), &directory)
+            .log_err()
+    }
+}
+
 #[async_trait(?Send)]
 impl LspAdapter for ExtensionLspAdapter {
     fn name(&self) -> LanguageServerName {
         self.language_server_id.clone()
+    }
+
+    fn supports_background_updates(&self) -> bool {
+        self.managed_container().is_some()
     }
 
     fn code_action_kinds(&self) -> Option<Vec<CodeActionKind>> {

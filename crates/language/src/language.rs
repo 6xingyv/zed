@@ -328,7 +328,7 @@ pub struct PromptResponseContext {
 #[derive(Clone)]
 pub struct ResolvedLanguageServerBinary {
     pub binary: LanguageServerBinary,
-    pub installation_lease: Option<Arc<fs::FileLock>>,
+    pub installation_leases: Vec<Arc<fs::FileLock>>,
     pub previous: Option<Box<ResolvedLanguageServerBinary>>,
 }
 
@@ -336,8 +336,17 @@ impl From<LanguageServerBinary> for ResolvedLanguageServerBinary {
     fn from(binary: LanguageServerBinary) -> Self {
         Self {
             binary,
-            installation_lease: None,
+            installation_leases: Vec::new(),
             previous: None,
+        }
+    }
+}
+
+impl ResolvedLanguageServerBinary {
+    pub fn extend_installation_leases(&mut self, leases: &[Arc<fs::FileLock>]) {
+        self.installation_leases.extend_from_slice(leases);
+        if let Some(previous) = &mut self.previous {
+            previous.extend_installation_leases(leases);
         }
     }
 }
@@ -762,6 +771,12 @@ pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
 pub trait LspInstaller {
     type BinaryVersion;
 
+    /// Overrides the default language server download directory for installers
+    /// that are restricted to their own working directory.
+    fn installation_container(&self) -> Option<Arc<Path>> {
+        None
+    }
+
     /// For installers whose release identity is not available from an installed package manifest.
     fn version_key(&self, _version: &Self::BinaryVersion) -> Option<String> {
         None
@@ -905,8 +920,11 @@ where
             let pre_release = binary_options.pre_release;
             let managed = self.supports_background_updates();
             let lookup_started = Instant::now();
-            let Some(container_dir) = delegate.language_server_download_dir(&self.name()).await
-            else {
+            let container_dir = match self.installation_container() {
+                Some(directory) => Some(directory),
+                None => delegate.language_server_download_dir(&self.name()).await,
+            };
+            let Some(container_dir) = container_dir else {
                 return (Err(anyhow::anyhow!("no language server download dir defined")), None);
             };
             let local_binary = if managed {

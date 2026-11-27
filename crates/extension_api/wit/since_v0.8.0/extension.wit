@@ -97,6 +97,20 @@ world extension {
     /// Returns the command used to start up the language server.
     export language-server-command: func(language-server-id: string, worktree: borrow<worktree>) -> result<command, string>;
 
+    /// Finds a user-installed language server for this worktree without network access.
+    export local-language-server-command: func(language-server-id: string, worktree: borrow<worktree>) -> result<option<command>, string>;
+
+    /// Resolves an existing installation without network access or modifying files.
+    /// The directory is relative to the extension working directory; "." denotes legacy installations.
+    export cached-language-server-command: func(language-server-id: string, installation-directory: string) -> result<option<command>, string>;
+
+    /// Returns a stable release identifier for the selected release channel.
+    export latest-language-server-version: func(language-server-id: string, pre-release: bool) -> result<string, string>;
+
+    /// Installs the exact requested version into the supplied empty directory.
+    /// Returns the same command as cached-language-server-command for that directory.
+    export install-language-server: func(language-server-id: string, version: string, installation-directory: string) -> result<command, string>;
+
     /// Returns the initialization options to pass to the language server on startup.
     ///
     /// The initialization options are represented as a JSON string.

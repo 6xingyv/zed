@@ -126,6 +126,20 @@ pub struct ExtensionManifest {
     pub language_model_providers: BTreeMap<Arc<str>, LanguageModelProviderManifestEntry>,
 }
 
+/// A filesystem-safe directory name shared by the managed LSP installer and cleanup.
+pub fn managed_language_server_directory_name(id: &LanguageServerName) -> Option<String> {
+    let name = &id.0;
+    if name.is_empty()
+        || name.ends_with('.')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(format!("server-{name}"))
+}
+
 impl ExtensionManifest {
     /// Returns the set of features provided by the extension.
     pub fn provides(&self) -> BTreeSet<ExtensionProvides> {
@@ -258,6 +272,9 @@ pub struct LanguageServerManifestEntry {
     pub language_ids: HashMap<LanguageName, String>,
     #[serde(default)]
     pub code_action_kinds: Option<Vec<lsp::CodeActionKind>>,
+    /// Opts into host-managed, side-by-side language server installations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_updates: bool,
     /// Languages (from `languages`) for which this language server is not started
     /// unless the user explicitly lists it in their `language_servers` setting.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -669,6 +686,7 @@ mod tests {
             [language_servers.opt-in-server]
             languages = ["Julia", "Markdown"]
             opt_in_languages = ["Julia"]
+            managed_updates = true
         "#})
         .expect("manifest should parse");
 
@@ -679,6 +697,7 @@ mod tests {
             &manifest.language_servers[&LanguageServerName::new_static("default-server")];
         assert!(default_server.opt_in_languages().is_empty());
         assert!(!default_server.is_opt_in_for(&julia));
+        assert!(!default_server.managed_updates);
 
         let opt_in_server =
             &manifest.language_servers[&LanguageServerName::new_static("opt-in-server")];
@@ -686,6 +705,7 @@ mod tests {
             opt_in_server.languages().into_iter().collect::<Vec<_>>(),
             vec![julia.clone(), markdown.clone()]
         );
+        assert!(opt_in_server.managed_updates);
         assert!(opt_in_server.is_opt_in_for(&julia));
         assert!(!opt_in_server.is_opt_in_for(&markdown));
     }

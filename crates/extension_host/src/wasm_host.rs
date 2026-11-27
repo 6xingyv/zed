@@ -1,9 +1,10 @@
 pub mod wit;
 
 use crate::capability_granter::CapabilityGranter;
-use crate::{ExtensionManifest, ExtensionSettings};
+use crate::{ExtensionManifest, ExtensionSettings, work_dir};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
+use collections::HashMap;
 use dap::{DebugRequest, StartDebuggingRequestArgumentsRequest};
 use extension::{
     CodeLabel, Command, Completion, ContextServerConfiguration, DebugAdapterBinary,
@@ -11,7 +12,7 @@ use extension::{
     ProjectDelegate, SlashCommand, SlashCommandArgumentCompletion, SlashCommandOutput, Symbol,
     WorktreeDelegate,
 };
-use fs::Fs;
+use fs::{FileLock, Fs};
 use futures::future::LocalBoxFuture;
 use futures::{
     Future, FutureExt, StreamExt as _,
@@ -62,16 +63,13 @@ pub struct WasmHost {
 #[derive(Clone, Debug)]
 pub struct WasmExtension {
     tx: UnboundedSender<ExtensionCall>,
+    update_tx: Option<UnboundedSender<ExtensionCall>>,
     pub manifest: Arc<ExtensionManifest>,
     pub work_dir: Arc<Path>,
     pub zed_api_version: Version,
     _task: Arc<Task<Result<(), gpui_tokio::JoinError>>>,
-}
-
-impl Drop for WasmExtension {
-    fn drop(&mut self) {
-        self.tx.close_channel();
-    }
+    work_dir_lease: Arc<FileLock>,
+    server_leases: Arc<HashMap<LanguageServerName, Arc<FileLock>>>,
 }
 
 #[async_trait]
@@ -82,6 +80,12 @@ impl extension::Extension for WasmExtension {
 
     fn work_dir(&self) -> Arc<Path> {
         self.work_dir.clone()
+    }
+
+    fn language_server_installation_leases(&self, id: &LanguageServerName) -> Vec<Arc<FileLock>> {
+        let mut leases = vec![self.work_dir_lease.clone()];
+        leases.extend(self.server_leases.get(id).cloned());
+        leases
     }
 
     async fn language_server_command(
@@ -104,6 +108,104 @@ impl extension::Extension for WasmExtension {
                     .await?
                     .map_err(|err| store.data().extension_error(err))?;
 
+                Ok(command.into())
+            }
+            .boxed()
+        })
+        .await?
+    }
+
+    fn supports_managed_language_server_updates(&self, id: &LanguageServerName) -> bool {
+        self.update_tx.is_some()
+            && self
+                .manifest
+                .language_servers
+                .get(id)
+                .is_some_and(|server| server.managed_updates)
+    }
+
+    async fn local_language_server_command(
+        &self,
+        id: LanguageServerName,
+        worktree: Arc<dyn WorktreeDelegate>,
+        status_source: EntityId,
+    ) -> Result<Option<Command>> {
+        self.call_with_language_server_status_source(status_source, move |extension, store| {
+            async move {
+                let resource = store.data_mut().table.push(worktree)?;
+                let wit::Extension::V0_8_0(extension) = extension else {
+                    bail!("managed language server updates require extension API 0.8.0");
+                };
+                let command = extension
+                    .call_local_language_server_command(&mut *store, &id.0, resource)
+                    .await?
+                    .map_err(|error| store.data().extension_error(error))?;
+                Ok(command.map(Into::into))
+            }
+            .boxed()
+        })
+        .await?
+    }
+
+    async fn cached_language_server_command(
+        &self,
+        id: LanguageServerName,
+        directory: String,
+        status_source: EntityId,
+    ) -> Result<Option<Command>> {
+        self.call_with_language_server_status_source(status_source, move |extension, store| {
+            async move {
+                let wit::Extension::V0_8_0(extension) = extension else {
+                    bail!("managed language server updates require extension API 0.8.0");
+                };
+                let command = extension
+                    .call_cached_language_server_command(&mut *store, &id.0, &directory)
+                    .await?
+                    .map_err(|error| store.data().extension_error(error))?;
+                Ok(command.map(Into::into))
+            }
+            .boxed()
+        })
+        .await?
+    }
+
+    async fn latest_language_server_version(
+        &self,
+        id: LanguageServerName,
+        pre_release: bool,
+        status_source: EntityId,
+    ) -> Result<String> {
+        self.call_update(status_source, move |extension, store| {
+            async move {
+                let wit::Extension::V0_8_0(extension) = extension else {
+                    bail!("managed language server updates require extension API 0.8.0");
+                };
+                extension
+                    .call_latest_language_server_version(&mut *store, &id.0, pre_release)
+                    .await?
+                    .map_err(|error| store.data().extension_error(error))
+            }
+            .boxed()
+        })
+        .await?
+    }
+
+    async fn install_language_server(
+        &self,
+        id: LanguageServerName,
+        version: String,
+        directory: String,
+        status_source: EntityId,
+    ) -> Result<Command> {
+        self.call_update(status_source, move |extension, store| {
+            async move {
+                let wit::Extension::V0_8_0(extension) = extension else {
+                    bail!("managed language server updates require extension API 0.8.0");
+                };
+                let command = extension
+                    .call_install_language_server(&mut *store, &id.0, &version, &directory)
+                    .await?
+                    .map_err(|error| store.data().extension_error(error))?;
                 Ok(command.into())
             }
             .boxed()
@@ -665,77 +767,123 @@ impl WasmHost {
             })
         };
 
-        let load_extension = |zed_api_version: Version, component| async move {
-            let wasi_ctx = this.build_wasi_ctx(&manifest).await?;
-            let mut store = wasmtime::Store::new(
-                &this.engine,
-                WasmState {
-                    ctx: wasi_ctx,
-                    manifest: manifest.clone(),
-                    table: ResourceTable::new(),
-                    host: this.clone(),
-                    capability_granter: CapabilityGranter::new(
-                        this.granted_capabilities.clone(),
-                        manifest.clone(),
-                    ),
-                    language_server_status_source: None,
-                },
-            );
-            // Store will yield after 1 tick, and get a new deadline of 1 tick after each yield.
-            store.set_epoch_deadline(1);
-            store.epoch_deadline_async_yield_and_update(1);
-
-            let mut extension = Extension::instantiate_async(
-                &executor,
-                &mut store,
-                this.release_channel,
-                zed_api_version.clone(),
-                &component,
-            )
-            .await?;
-
-            extension
-                .call_init_extension(&mut store)
-                .await
-                .map_err(anyhow::Error::from)
-                .context("failed to initialize wasm extension")?;
-
-            let (tx, mut rx) = mpsc::unbounded::<ExtensionCall>();
-            let extension_task = async move {
-                while let Some(call) = rx.next().await {
-                    (call)(&mut extension, &mut store).await;
-                }
-            };
-
-            anyhow::Ok((
-                extension_task,
-                manifest.clone(),
-                this.work_dir.join(manifest.id.as_ref()).into(),
-                tx,
-                zed_api_version,
-            ))
-        };
-
         cx.spawn(async move |cx| {
             let (zed_api_version, component) = compile_task.await?;
-
-            // Run wasi-dependent operations on tokio.
-            // wasmtime_wasi internally uses tokio for I/O operations.
-            let (extension_task, manifest, work_dir, tx, zed_api_version) =
-                gpui_tokio::Tokio::spawn(cx, load_extension(zed_api_version, component)).await??;
-
-            // Run the extension message loop on tokio since extension
-            // calls may invoke wasi functions that require a tokio runtime.
+            let managed = zed_api_version >= Version::new(0, 8, 0)
+                && manifest
+                    .language_servers
+                    .values()
+                    .any(|server| server.managed_updates);
+            let work_dir_lease = Arc::new(
+                work_dir::lock_extension_work_dir(this.fs.as_ref(), &this.work_dir, &manifest.id)
+                    .await?,
+            );
+            let server_leases = Arc::new(
+                work_dir::lock_managed_servers(this.fs.as_ref(), &this.work_dir, &manifest).await?,
+            );
+            let (extension_task, tx, update_tx) = gpui_tokio::Tokio::spawn(cx, {
+                let this = this.clone();
+                let manifest = manifest.clone();
+                let zed_api_version = zed_api_version.clone();
+                let work_dir_lease = work_dir_lease.clone();
+                let server_leases = server_leases.clone();
+                async move {
+                    let (extension, store) = this
+                        .instantiate_extension(&executor, &manifest, &zed_api_version, &component)
+                        .await?;
+                    let (tx, rx) = mpsc::unbounded::<ExtensionCall>();
+                    let (update_tx, update_worker) = if managed {
+                        let (extension, store) = this
+                            .instantiate_extension(
+                                &executor,
+                                &manifest,
+                                &zed_api_version,
+                                &component,
+                            )
+                            .await?;
+                        let (tx, rx) = mpsc::unbounded::<ExtensionCall>();
+                        (Some(tx), Some(Self::run_extension(extension, store, rx)))
+                    } else {
+                        (None, None)
+                    };
+                    let task = async move {
+                        // Cancellation is asynchronous; retain the leases until both stores are dropped.
+                        let _work_dir_lease = work_dir_lease;
+                        let _server_leases = server_leases;
+                        let main_worker = Self::run_extension(extension, store, rx);
+                        if let Some(update_worker) = update_worker {
+                            futures::join!(main_worker, update_worker);
+                        } else {
+                            main_worker.await;
+                        }
+                    };
+                    anyhow::Ok((task, tx, update_tx))
+                }
+            })
+            .await??;
             let task = Arc::new(gpui_tokio::Tokio::spawn(cx, extension_task));
 
             Ok(WasmExtension {
+                work_dir: this.work_dir.join(manifest.id.as_ref()).into(),
                 manifest,
-                work_dir,
                 tx,
+                update_tx,
                 zed_api_version,
                 _task: task,
+                work_dir_lease,
+                server_leases,
             })
         })
+    }
+
+    async fn instantiate_extension(
+        self: &Arc<Self>,
+        executor: &BackgroundExecutor,
+        manifest: &Arc<ExtensionManifest>,
+        version: &Version,
+        component: &Component,
+    ) -> Result<(Extension, Store<WasmState>)> {
+        let wasi_ctx = self.build_wasi_ctx(manifest).await?;
+        let mut store = Store::new(
+            &self.engine,
+            WasmState {
+                ctx: wasi_ctx,
+                manifest: manifest.clone(),
+                table: ResourceTable::new(),
+                host: self.clone(),
+                capability_granter: CapabilityGranter::new(
+                    self.granted_capabilities.clone(),
+                    manifest.clone(),
+                ),
+                language_server_status_source: None,
+            },
+        );
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_async_yield_and_update(1);
+        let extension = Extension::instantiate_async(
+            executor,
+            &mut store,
+            self.release_channel,
+            version.clone(),
+            component,
+        )
+        .await?;
+        extension
+            .call_init_extension(&mut store)
+            .await
+            .map_err(anyhow::Error::from)
+            .context("failed to initialize wasm extension")?;
+        Ok((extension, store))
+    }
+
+    async fn run_extension(
+        mut extension: Extension,
+        mut store: Store<WasmState>,
+        mut rx: mpsc::UnboundedReceiver<ExtensionCall>,
+    ) {
+        while let Some(call) = rx.next().await {
+            (call)(&mut extension, &mut store).await;
+        }
     }
 
     async fn build_wasi_ctx(&self, manifest: &Arc<ExtensionManifest>) -> Result<WasiCtx> {
@@ -891,7 +1039,36 @@ impl WasmExtension {
             + Send
             + for<'a> FnOnce(&'a mut Extension, &'a mut Store<WasmState>) -> BoxFuture<'a, T>,
     {
-        self.call(move |extension, store| {
+        self.call_on_with_status(&self.tx, source, f).await
+    }
+
+    async fn call_update<T, Fn>(&self, source: EntityId, f: Fn) -> Result<T>
+    where
+        T: 'static + Send,
+        Fn: 'static
+            + Send
+            + for<'a> FnOnce(&'a mut Extension, &'a mut Store<WasmState>) -> BoxFuture<'a, T>,
+    {
+        let tx = self
+            .update_tx
+            .as_ref()
+            .context("managed language server updates are not supported")?;
+        self.call_on_with_status(tx, source, f).await
+    }
+
+    async fn call_on_with_status<T, Fn>(
+        &self,
+        tx: &UnboundedSender<ExtensionCall>,
+        source: EntityId,
+        f: Fn,
+    ) -> Result<T>
+    where
+        T: 'static + Send,
+        Fn: 'static
+            + Send
+            + for<'a> FnOnce(&'a mut Extension, &'a mut Store<WasmState>) -> BoxFuture<'a, T>,
+    {
+        self.call_on(tx, move |extension, store| {
             async move {
                 debug_assert!(store.data().language_server_status_source.is_none());
 
@@ -915,22 +1092,31 @@ impl WasmExtension {
             + Send
             + for<'a> FnOnce(&'a mut Extension, &'a mut Store<WasmState>) -> BoxFuture<'a, T>,
     {
+        self.call_on(&self.tx, f).await
+    }
+
+    async fn call_on<T, Fn>(&self, tx: &UnboundedSender<ExtensionCall>, f: Fn) -> Result<T>
+    where
+        T: 'static + Send,
+        Fn: 'static
+            + Send
+            + for<'a> FnOnce(&'a mut Extension, &'a mut Store<WasmState>) -> BoxFuture<'a, T>,
+    {
         let (return_tx, return_rx) = oneshot::channel();
-        self.tx
-            .unbounded_send(Box::new(move |extension, store| {
-                async {
-                    let result = f(extension, store).await;
-                    return_tx.send(result).ok();
-                }
-                .boxed()
-            }))
-            .map_err(|_| {
-                anyhow!(
-                    "wasm extension channel should not be closed yet, extension {} (id {})",
-                    self.manifest.name,
-                    self.manifest.id,
-                )
-            })?;
+        tx.unbounded_send(Box::new(move |extension, store| {
+            async {
+                let result = f(extension, store).await;
+                return_tx.send(result).ok();
+            }
+            .boxed()
+        }))
+        .map_err(|_| {
+            anyhow!(
+                "wasm extension channel should not be closed yet, extension {} (id {})",
+                self.manifest.name,
+                self.manifest.id,
+            )
+        })?;
         return_rx.await.with_context(|| {
             format!(
                 "wasm extension channel, extension {} (id {})",

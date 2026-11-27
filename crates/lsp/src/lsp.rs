@@ -123,7 +123,7 @@ pub struct LanguageServer {
     version: Option<SharedString>,
     process_name: Arc<str>,
     binary: LanguageServerBinary,
-    installation_lease: Option<Arc<fs::FileLock>>,
+    installation_leases: Vec<Arc<fs::FileLock>>,
     capabilities: RwLock<ServerCapabilities>,
     /// Configuration sent to the server, stored for display in the language server logs
     /// buffer. This is represented as the message sent to the LSP in order to avoid cloning it (can
@@ -709,7 +709,7 @@ impl LanguageServer {
                 .map(|name| Arc::from(name.to_string_lossy()))
                 .unwrap_or_default(),
             binary,
-            installation_lease: None,
+            installation_leases: Vec::new(),
             capabilities: Default::default(),
             configuration,
             code_action_kinds,
@@ -1202,8 +1202,8 @@ impl LanguageServer {
         })
     }
 
-    pub fn with_installation_lease(mut self, lease: Option<Arc<fs::FileLock>>) -> Self {
-        self.installation_lease = lease;
+    pub fn with_installation_leases(mut self, leases: Vec<Arc<fs::FileLock>>) -> Self {
+        self.installation_leases = leases;
         self
     }
 
@@ -1229,9 +1229,9 @@ impl LanguageServer {
         let name = self.name.clone();
         let server_id = self.server_id;
         let mut timer = self.executor.timer(SERVER_SHUTDOWN_TIMEOUT).fuse();
-        let installation_lease = self.installation_lease.clone();
+        let installation_leases = self.installation_leases.clone();
         Some(async move {
-            let _installation_lease = installation_lease;
+            let _installation_leases = installation_leases;
             log::debug!("language server shutdown started");
 
             let shutdown_timed_out = select! {
@@ -1274,9 +1274,9 @@ impl LanguageServer {
                 if let Err(error) = child.kill() {
                     log::warn!("failed to kill language server {name} (id {server_id}): {error}");
                 }
-                if _installation_lease.is_some() {
+                if !_installation_leases.is_empty() {
                     // A kill request does not mean the process has exited yet.
-                    let lease = _installation_lease.clone();
+                    let lease = _installation_leases.clone();
                     executor
                         .spawn(async move {
                             let _lease = lease;

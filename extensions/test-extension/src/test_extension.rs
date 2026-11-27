@@ -151,6 +151,48 @@ impl zed::Extension for TestExtension {
         })
     }
 
+    fn cached_language_server_command(
+        &mut self,
+        language_server_id: &LanguageServerId,
+        installation_directory: &str,
+    ) -> Result<Option<zed::Command>> {
+        assert_eq!(language_server_id.as_ref(), "managed-test");
+        let command = format!("{installation_directory}/managed-test-server");
+        Ok(fs::metadata(&command)
+            .is_ok_and(|metadata| metadata.is_file())
+            .then(|| zed::Command {
+                command,
+                args: vec![],
+                env: Default::default(),
+            }))
+    }
+
+    fn latest_language_server_version(
+        &mut self,
+        language_server_id: &LanguageServerId,
+        pre_release: bool,
+    ) -> Result<String> {
+        assert_eq!(language_server_id.as_ref(), "managed-test");
+        Ok(if pre_release { "v2.0.0-beta" } else { "v1.0.0" }.into())
+    }
+
+    fn install_language_server(
+        &mut self,
+        language_server_id: &LanguageServerId,
+        version: &str,
+        installation_directory: &str,
+    ) -> Result<zed::Command> {
+        assert_eq!(language_server_id.as_ref(), "managed-test");
+        let command = format!("{installation_directory}/managed-test-server");
+        zed::download_file(
+            &format!("https://fake-download.example.com/managed-test-{version}"),
+            &command,
+            zed::DownloadedFileType::Uncompressed,
+        )?;
+        self.cached_language_server_command(language_server_id, installation_directory)?
+            .ok_or_else(|| "missing managed test server".into())
+    }
+
     fn label_for_completion(
         &self,
         _language_server_id: &LanguageServerId,

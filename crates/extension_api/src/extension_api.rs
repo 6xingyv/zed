@@ -82,6 +82,51 @@ pub trait Extension: Send + Sync {
         Err("`language_server_command` not implemented".to_string())
     }
 
+    /// Finds a user-installed language server for this worktree without network access.
+    /// Used only by servers with `managed_updates = true` in the extension manifest.
+    fn local_language_server_command(
+        &mut self,
+        _language_server_id: &LanguageServerId,
+        _worktree: &Worktree,
+    ) -> Result<Option<Command>> {
+        Ok(None)
+    }
+
+    /// Resolves an existing installation without network access or modifying files.
+    /// `installation_directory` is relative to the extension working directory.
+    /// A directory of "." refers to installations created by earlier extension versions;
+    /// do not resolve a managed installation from that lookup.
+    /// Managed commands must be independent of the project and refer to files in the installation.
+    fn cached_language_server_command(
+        &mut self,
+        _language_server_id: &LanguageServerId,
+        _installation_directory: &str,
+    ) -> Result<Option<Command>> {
+        Ok(None)
+    }
+
+    /// Returns a stable release identifier. This and `install_language_server` run in a
+    /// separate extension instance; neither may rely on mutable state from other callbacks.
+    fn latest_language_server_version(
+        &mut self,
+        _language_server_id: &LanguageServerId,
+        _pre_release: bool,
+    ) -> Result<String> {
+        Err("`latest_language_server_version` not implemented".to_string())
+    }
+
+    /// Installs the specified version into an empty directory relative to the extension
+    /// working directory. Zed owns the managed installation directories and their cleanup.
+    /// Do not modify or remove other installations, including legacy ones.
+    fn install_language_server(
+        &mut self,
+        _language_server_id: &LanguageServerId,
+        _version: &str,
+        _installation_directory: &str,
+    ) -> Result<Command> {
+        Err("`install_language_server` not implemented".to_string())
+    }
+
     /// Returns the initialization options to pass to the specified language server.
     fn language_server_initialization_options(
         &mut self,
@@ -370,6 +415,43 @@ impl wit::Guest for Component {
     ) -> Result<wit::Command> {
         let language_server_id = LanguageServerId(language_server_id);
         extension().language_server_command(&language_server_id, worktree)
+    }
+
+    fn local_language_server_command(
+        language_server_id: String,
+        worktree: &wit::Worktree,
+    ) -> Result<Option<wit::Command>> {
+        extension().local_language_server_command(&LanguageServerId(language_server_id), worktree)
+    }
+
+    fn cached_language_server_command(
+        language_server_id: String,
+        installation_directory: String,
+    ) -> Result<Option<wit::Command>> {
+        extension().cached_language_server_command(
+            &LanguageServerId(language_server_id),
+            &installation_directory,
+        )
+    }
+
+    fn latest_language_server_version(
+        language_server_id: String,
+        pre_release: bool,
+    ) -> Result<String> {
+        extension()
+            .latest_language_server_version(&LanguageServerId(language_server_id), pre_release)
+    }
+
+    fn install_language_server(
+        language_server_id: String,
+        version: String,
+        installation_directory: String,
+    ) -> Result<wit::Command> {
+        extension().install_language_server(
+            &LanguageServerId(language_server_id),
+            &version,
+            &installation_directory,
+        )
     }
 
     fn language_server_initialization_options(

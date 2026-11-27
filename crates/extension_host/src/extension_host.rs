@@ -2,6 +2,7 @@ mod capability_granter;
 pub mod extension_settings;
 pub mod headless_host;
 pub mod wasm_host;
+mod work_dir;
 
 #[cfg(test)]
 mod extension_store_test;
@@ -468,6 +469,22 @@ impl ExtensionStore {
             this.update(cx, |this, cx| this.check_for_updates(cx)).ok();
         })
         .detach();
+
+        this.tasks.push(cx.spawn({
+            let fs = this.fs.clone();
+            let work_root = this.wasm_host.work_dir.clone();
+            let installed_root = this.installed_dir.clone();
+            async move |_, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(work_dir::SWEEP_INTERVAL)
+                        .await;
+                    work_dir::sweep(&fs, &work_root, &installed_root)
+                        .await
+                        .log_err();
+                }
+            }
+        }));
 
         // Perform all extension loading in a single task to ensure that we
         // never attempt to simultaneously load/unload extensions from multiple
@@ -1043,7 +1060,8 @@ impl ExtensionStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let extension_dir = self.installed_dir.join(extension_id.as_ref());
-        let work_dir = self.wasm_host.work_dir.join(extension_id.as_ref());
+        let work_root = self.wasm_host.work_dir.clone();
+        let installed_root = self.installed_dir.clone();
         let fs = self.fs.clone();
 
         let extension_manifest = self.extension_manifest_for_id(&extension_id).cloned();
@@ -1076,30 +1094,9 @@ impl ExtensionStore {
                 .update(cx, |extension_store, cx| extension_store.reload(None, cx))?
                 .await;
 
-            // There's a race between wasm extension fully stopping and the directory removal.
-            // On Windows, it's impossible to remove a directory that has a process running in it.
-            for i in 0..3 {
-                cx.background_executor()
-                    .timer(Duration::from_millis(i * 100))
-                    .await;
-                let removal_result = fs
-                    .remove_dir(
-                        &work_dir,
-                        RemoveOptions {
-                            recursive: true,
-                            ignore_if_not_exists: true,
-                        },
-                    )
-                    .await;
-                match removal_result {
-                    Ok(()) => break,
-                    Err(e) => {
-                        if i == 2 {
-                            log::error!("Failed to remove extension work dir {work_dir:?} : {e}");
-                        }
-                    }
-                }
-            }
+            work_dir::request_removal(fs.as_ref(), &work_root, &installed_root, &extension_id)
+                .await
+                .log_err();
 
             extension_store.update(cx, |_, cx| {
                 cx.emit(Event::ExtensionUninstalled(extension_id.clone()));
@@ -1698,13 +1695,11 @@ impl ExtensionStore {
                     let extension = Arc::new(wasm_extension.clone());
 
                     for (language_server_id, language_server_config) in &manifest.language_servers {
-                        for language in language_server_config.languages() {
-                            this.proxy.register_language_server(
-                                extension.clone(),
-                                language_server_id.clone(),
-                                language,
-                            );
-                        }
+                        this.proxy.register_language_server(
+                            extension.clone(),
+                            language_server_id.clone(),
+                            language_server_config.languages().into_iter().collect(),
+                        );
                     }
 
                     for id in manifest.context_servers.keys() {
